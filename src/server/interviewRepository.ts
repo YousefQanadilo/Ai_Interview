@@ -107,52 +107,51 @@ export async function updateInterviewStage(
   });
 }
 
-/** Save the full UI session snapshot and searchable session metadata in SQLite. */
-export async function saveInterviewSessionSnapshot(session: InterviewSession): Promise<InterviewSession> {
+/** Save the full UI session snapshot and searchable session metadata in SQLite, owned by `ownerId`. */
+export async function saveInterviewSessionSnapshot(ownerId: string, session: InterviewSession): Promise<InterviewSession> {
+  const owner = required(ownerId, 'owner id');
   validateInterviewSession(session);
+  const existing = await prisma.interviewSession.findUnique({ where: { id: session.id }, select: { ownerId: true } });
+  // Another owner's session looks exactly like a missing one, so IDs cannot be probed.
+  if (existing && existing.ownerId !== owner) throw new SessionNotFoundError();
   const startedAt = new Date(session.startedAt);
   const endedAt = session.endedAt === undefined ? null : new Date(session.endedAt);
-  await prisma.interviewSession.upsert({
-    where: { id: session.id },
-    create: {
-      id: session.id,
-      role: session.role,
-      domain: session.domain,
-      currentStage: session.currentStage,
-      startedAt,
-      endedAt,
-      totalDurationSeconds: session.totalDurationSeconds,
-      sessionData: JSON.stringify(session),
-    },
-    update: {
-      role: session.role,
-      domain: session.domain,
-      currentStage: session.currentStage,
-      startedAt,
-      endedAt,
-      totalDurationSeconds: session.totalDurationSeconds,
-      sessionData: JSON.stringify(session),
-    },
-  });
+  const fields = {
+    role: session.role,
+    domain: session.domain,
+    currentStage: session.currentStage,
+    startedAt,
+    endedAt,
+    totalDurationSeconds: session.totalDurationSeconds,
+    sessionData: JSON.stringify(session),
+  };
+  if (existing) {
+    await prisma.interviewSession.update({ where: { id: session.id }, data: fields });
+  } else {
+    await prisma.interviewSession.create({ data: { id: session.id, ownerId: owner, ...fields } });
+  }
   return session;
 }
 
-/** PUT semantics: an update must refer to an existing database record. */
-export async function updateInterviewSessionSnapshot(id: string, session: InterviewSession): Promise<InterviewSession> {
+/** PUT semantics: an update must refer to an existing record that belongs to `ownerId`. */
+export async function updateInterviewSessionSnapshot(
+  ownerId: string,
+  id: string,
+  session: InterviewSession,
+): Promise<InterviewSession> {
   if (id !== session.id) throw new Error('Session ID does not match URL');
-  const existing = await prisma.interviewSession.findUnique({ where: { id }, select: { id: true } });
+  const existing = await prisma.interviewSession.findFirst({
+    where: { id, ownerId: required(ownerId, 'owner id') },
+    select: { id: true },
+  });
   if (!existing) throw new SessionNotFoundError();
-  return saveInterviewSessionSnapshot(session);
+  return saveInterviewSessionSnapshot(ownerId, session);
 }
 
-export async function getInterviewSessionSnapshot(id: string): Promise<InterviewSession | null> {
-  const record = await prisma.interviewSession.findUnique({
-    where: { id: required(id, 'session id') },
-    select: { sessionData: true },
-  });
-  if (!record || record.sessionData === '{}') return null;
+function parseSnapshot(sessionData: string): InterviewSession | null {
+  if (sessionData === '{}') return null;
   try {
-    const value: unknown = JSON.parse(record.sessionData);
+    const value: unknown = JSON.parse(sessionData);
     validateInterviewSession(value);
     return value;
   } catch {
@@ -160,23 +159,24 @@ export async function getInterviewSessionSnapshot(id: string): Promise<Interview
   }
 }
 
-export async function listInterviewSessionSnapshots(): Promise<InterviewSession[]> {
+export async function getInterviewSessionSnapshot(ownerId: string, id: string): Promise<InterviewSession | null> {
+  const record = await prisma.interviewSession.findFirst({
+    where: { id: required(id, 'session id'), ownerId: required(ownerId, 'owner id') },
+    select: { sessionData: true },
+  });
+  return record ? parseSnapshot(record.sessionData) : null;
+}
+
+/** Only the caller's own sessions. Rows saved before ownership existed have no owner and are never listed. */
+export async function listInterviewSessionSnapshots(ownerId: string): Promise<InterviewSession[]> {
   const records = await prisma.interviewSession.findMany({
+    where: { ownerId: required(ownerId, 'owner id') },
     select: { sessionData: true },
     orderBy: { startedAt: 'desc' },
     take: 100,
   });
-  const sessions: InterviewSession[] = [];
-  for (const record of records) {
-    try {
-      const value: unknown = JSON.parse(record.sessionData);
-      validateInterviewSession(value);
-      sessions.push(value);
-    } catch {
-      // Ignore legacy rows and any invalid snapshot rather than breaking all history.
-    }
-  }
-  return sessions;
+  // Skip legacy or invalid snapshots rather than breaking all history.
+  return records.map((record) => parseSnapshot(record.sessionData)).filter((s): s is InterviewSession => s !== null);
 }
 
 export async function addInterviewResponse(input: {
