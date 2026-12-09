@@ -33,6 +33,8 @@ model InterviewQuestion {
 model InterviewSession {
   id                   String               @id @default(cuid())
   studentId            String?
+  // Signed browser identity from src/server/ownerIdentity.ts; sessions are only visible to their owner.
+  ownerId              String?
   questionId           String?
   role                 String
   domain               String
@@ -49,6 +51,7 @@ model InterviewSession {
   remediationAttempts  RemediationAttempt[]
 
   @@index([studentId, startedAt])
+  @@index([ownerId, startedAt])
   @@index([startedAt])
 }
 
