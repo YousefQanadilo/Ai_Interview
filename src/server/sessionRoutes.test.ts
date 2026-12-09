@@ -5,10 +5,17 @@ import test from 'node:test';
 import type { InterviewSession } from '../types/interview';
 import { SAMPLE_SESSION } from '../data/sampleSession';
 import { createSessionRouter, type SessionHistoryRepository } from './sessionRoutes';
+import { SessionNotFoundError } from './sessionValidation';
 
+/** Test owner comes from the x-test-owner header; omit it to simulate a missing identity middleware. */
 async function withApi(repository: SessionHistoryRepository, run: (baseUrl: string) => Promise<void>) {
   const app = express();
   app.use(express.json());
+  app.use((request, response, next) => {
+    const owner = request.header('x-test-owner') ?? 'owner-a';
+    if (owner !== 'none') response.locals.ownerId = owner;
+    next();
+  });
   app.use('/api/v1/sessions', createSessionRouter(repository));
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -21,15 +28,25 @@ async function withApi(repository: SessionHistoryRepository, run: (baseUrl: stri
   }
 }
 
+/** Mirrors the Prisma repository's ownership rules: another owner's session behaves as missing. */
 function memoryRepository(): SessionHistoryRepository {
-  const sessions = new Map<string, InterviewSession>();
+  const sessions = new Map<string, { ownerId: string; session: InterviewSession }>();
+  const own = (ownerId: string, id: string) => {
+    const row = sessions.get(id);
+    return row && row.ownerId === ownerId ? row : undefined;
+  };
   return {
-    list: async () => [...sessions.values()],
-    get: async (id) => sessions.get(id) ?? null,
-    save: async (session) => { sessions.set(session.id, session); return session; },
-    update: async (id, session) => {
-      if (!sessions.has(id)) throw new Error('not found');
-      sessions.set(id, session);
+    list: async (ownerId) => [...sessions.values()].filter((row) => row.ownerId === ownerId).map((row) => row.session),
+    get: async (ownerId, id) => own(ownerId, id)?.session ?? null,
+    save: async (ownerId, session) => {
+      const existing = sessions.get(session.id);
+      if (existing && existing.ownerId !== ownerId) throw new SessionNotFoundError();
+      sessions.set(session.id, { ownerId, session });
+      return session;
+    },
+    update: async (ownerId, id, session) => {
+      if (!own(ownerId, id)) throw new SessionNotFoundError();
+      sessions.set(id, { ownerId, session });
       return session;
     },
   };
@@ -77,5 +94,37 @@ test('session API reports repository failures without leaking database details',
     const response = await fetch(url);
     assert.equal(response.status, 500);
     assert.deepEqual(await response.json(), { error: 'Could not access interview sessions' });
+  });
+});
+
+test('session API only lets an owner list, read and update their own sessions', async () => {
+  await withApi(memoryRepository(), async (url) => {
+    const json = { 'Content-Type': 'application/json' };
+    const created = await fetch(url, { method: 'POST', headers: { ...json, 'x-test-owner': 'owner-a' }, body: JSON.stringify(SAMPLE_SESSION) });
+    assert.equal(created.status, 201);
+
+    const otherList = await fetch(url, { headers: { 'x-test-owner': 'owner-b' } });
+    assert.deepEqual((await otherList.json() as { sessions: InterviewSession[] }).sessions, []);
+
+    const otherRead = await fetch(`${url}/${SAMPLE_SESSION.id}`, { headers: { 'x-test-owner': 'owner-b' } });
+    assert.equal(otherRead.status, 404);
+
+    const forged = { ...SAMPLE_SESSION, totalDurationSeconds: 1 };
+    const otherUpdate = await fetch(`${url}/${SAMPLE_SESSION.id}`, {
+      method: 'PUT', headers: { ...json, 'x-test-owner': 'owner-b' }, body: JSON.stringify(forged),
+    });
+    assert.equal(otherUpdate.status, 404);
+    const otherOverwrite = await fetch(url, { method: 'POST', headers: { ...json, 'x-test-owner': 'owner-b' }, body: JSON.stringify(forged) });
+    assert.equal(otherOverwrite.status, 404);
+
+    const ownRead = await fetch(`${url}/${SAMPLE_SESSION.id}`, { headers: { 'x-test-owner': 'owner-a' } });
+    assert.equal((await ownRead.json() as { session: InterviewSession }).session.totalDurationSeconds, SAMPLE_SESSION.totalDurationSeconds);
+  });
+});
+
+test('session API refuses requests when no owner identity is set', async () => {
+  await withApi(memoryRepository(), async (url) => {
+    const response = await fetch(url, { headers: { 'x-test-owner': 'none' } });
+    assert.equal(response.status, 401);
   });
 });
